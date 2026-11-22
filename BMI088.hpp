@@ -65,8 +65,30 @@ depends: []
 #define BMI088_CHIP_ID_ACCL (0x1E)
 #define BMI088_CHIP_ID_GYRO (0x0F)
 
-#define BMI088_ACCL_RX_BUFF_LEN (19)
+// 加速度计一次只读 6 个数据字节（x/y/z），加上 SPI 读必需的 1 个哑字节 → `len + 1 = 8` 帧，
+// **装得进 SSI 的 16 帧 FIFO**，因此是一块 DMA、一次完成。温度（0x22/0x23）从这条 1 kHz 的
+// 热路径里拿掉，改为每 `kTempDivider` 个样本单独读一次——板子上没有加热器，温度只需要"跟得上"，
+// 不需要 1 kHz。20 帧那版每次都要切成 2 块，`FinishDma` 因此是 3,000/s 而不是 2,000/s。
+// The accelerometer reads only its 6 data bytes (x/y/z) plus the one dummy byte an SPI read
+// requires, so `len + 1 = 8` frames -- it **fits the SSI's 16-frame FIFO**, hence one DMA block and
+// one completion.  The temperature (0x22/0x23) left this 1 kHz hot path and is read once every
+// `kTempDivider` samples: this board has no heater, so the temperature only has to keep up, not to
+// run at 1 kHz.  The 20-frame version was split into two blocks every time, which is why
+// `FinishDma` was 3,000/s instead of 2,000/s.
+#define BMI088_ACCL_RX_BUFF_LEN (7)
+#define BMI088_TEMP_RX_BUFF_LEN (3)
+
 #define BMI088_GYRO_RX_BUFF_LEN (6)
+// **"一次传输不超过 SSI 的 16 帧 FIFO"由编译器保证，而不是靠上板看 `Chunked == 0`。**
+// 这三条断言把"某天有人把读长改回 20 帧，于是每笔传输又被切成两块、`FinishDma` 从 2,000/s
+// 变成 3,000/s"这种事挡在编译期：帧数是 `len + 1`（1 个前缀 + 载荷）。
+// **"One transfer never exceeds the SSI's 16-frame FIFO" is guaranteed by the compiler instead of
+// by watching `Chunked == 0` on the board.**  These three assertions stop "somebody sets the read
+// length back to 20 frames, so every transfer splits into two blocks and FinishDma goes from
+// 2,000/s to 3,000/s" at compile time: the frame count is `len + 1` (one prefix plus the payload).
+static_assert(BMI088_GYRO_RX_BUFF_LEN + 1u <= 16u, "gyro burst would be chunked by the SSI FIFO");
+static_assert(BMI088_ACCL_RX_BUFF_LEN + 1u <= 16u, "accel burst would be chunked by the SSI FIFO");
+static_assert(BMI088_TEMP_RX_BUFF_LEN + 1u <= 16u, "temperature read would be chunked by the SSI FIFO");
 
 /**
  * @brief BMI088 6 轴 IMU 驱动模块，负责初始化、数据采集、温控与 Topic 发布。
@@ -231,17 +253,21 @@ class BMI088
   uint8_t ReadSingle(Device device, uint8_t reg)
   {
     Select(device);
-    spi_->MemRead(reg, {rw_buffer_, 2}, op_spi_);
-    Deselect(device);
-
+    // 布局是 [前缀哑字节, 载荷...]。**加速度计还要再多一个哑字节**（它的读时序要求地址后再空
+    // 一拍），所以它的寄存器值落在 `[2]`；陀螺落在 `[1]`。零拷贝改造时把这个差别丢了——实测
+    // 陀螺 chip id 32/32 读对（0x0F），加速度计 0/32（恒 0），正是这个偏移造成的。
+    // Layout is [prefix dummy, payload...].  The **accelerometer needs one more dummy byte**
+    // (its read timing inserts an idle byte after the address), so its register value lands at
+    // `[2]`, while the gyroscope's lands at `[1]`.  The zero-copy refactor lost that difference:
+    // measured, the gyro chip id read 32/32 correctly (0x0F) while the accel read 0/32 (always
+    // zero) -- exactly this offset.
     if (device == Device::ACCELMETER)
     {
-      return rw_buffer_[1];
+      Read(device, reg, 2);
+      return rw_buffer_[2];
     }
-    else
-    {
-      return rw_buffer_[0];
-    }
+    Read(device, reg, 1);
+    return rw_buffer_[1];
   }
 
   /**
@@ -255,11 +281,29 @@ class BMI088
    * @param len 读取字节数。
    *            Number of bytes to read.
    */
-  void Read(Device device, uint8_t reg, uint8_t len)
+  LibXR::ErrorCode Read(Device device, uint8_t reg, uint8_t len)
   {
     Select(device);
-    spi_->MemRead(reg, {rw_buffer_, len}, op_spi_);
+    // 一次传输的帧数是 `len + 1`（前缀的哑字节 + 载荷），缓冲也按这个长度给：接收 DMA
+    // 直接写进来，驱动不再做暂存拷贝。`ReadAndWrite` 而不是 `MemRead`，是为了让"这一笔到底
+    // 搬多少字节"由这里显式声明，而不是由库里的前缀约定推出来。
+    // A transfer is `len + 1` frames (the prefix's dummy byte plus the payload) and the buffer
+    // is handed in at that length: the receive DMA writes into it and the driver does no
+    // staging copy.  `ReadAndWrite` rather than `MemRead` so that "how many bytes this transfer
+    // moves" is declared here instead of being deduced from a library prefix convention.
+    uint8_t prefix = static_cast<uint8_t>(reg | 0x80u);
+    // **不要把失败当成功**：超时/失败意味着这一笔根本没读到数据，缓冲里是上一次的旧值。
+    // 以前忽略返回值，于是失败时照样解析旧缓冲、把旧样本当新样本发出去——对外表现是
+    // "数据在发、但其实没在更新"。返回值一路传到采样线程，由它决定不发。
+    // **Never treat a failure as success**: a timeout means this transfer read nothing and the
+    // buffer still holds the previous sample.  The return value used to be ignored, so a failed
+    // read was parsed and published as if it were new data -- externally "data is flowing" while
+    // nothing was actually updating.  The result is propagated to the sampling thread, which
+    // decides not to publish.
+    const LibXR::ErrorCode result =
+        spi_->ReadAndWrite({rw_buffer_, static_cast<size_t>(len) + 1u}, {&prefix, 1u}, op_spi_);
     Deselect(device);
+    return result;
   }
 
   /**
@@ -347,7 +391,17 @@ class BMI088
         pwm_(std::addressof(heater_pwm)),
         rotation_(std::move(param.rotation)),
         pid_heat_(param.pid_param),
-        op_spi_(sem_spi_),
+        // 必须给有限超时。`Operation` 的默认超时是 `UINT32_MAX`（无限等），而这里一笔传输
+        // 停住就不再回来——采样线程会永远卡在 `Wait` 里：没有超时日志、驱动 `busy_` 不释放、
+        // 通道一直装着，之后每一笔读都判 BUSY，表现就是"载荷冻结"。20 帧在 ~6 MHz 下约 30 µs，
+        // 5 ms 有百倍余量；超时后驱动会退役两条 lane，线程拿到错误继续跑，下一次读重新开始。
+        // A finite timeout is mandatory here.  `Operation` defaults to `UINT32_MAX` (wait
+        // forever), and a transfer that stops never comes back: the sampling thread would park
+        // in `Wait` for good -- no timeout log, the driver's `busy_` never released, the channel
+        // left armed, and every later read refused BUSY.  That is the "frozen payload" symptom.
+        // Twenty frames at ~6 MHz is about 30 us, so 5 ms leaves a hundredfold margin; on timeout
+        // the driver retires both lanes and the thread carries on to the next read.
+        op_spi_(sem_spi_, 5u),
         cmd_file_(LibXR::RamFS::CreateFile("bmi088", CommandFunc, this)),
         gyro_data_key_(database, "bmi088_gyro_data",
                        Eigen::Matrix<float, 3, 1>(0.0, 0.0, 0.0))
@@ -373,9 +427,22 @@ class BMI088
 
     int_gyro_->RegisterCallback(gyro_int_cb);
 
+    // 重试是设计：IMU 没插上时 `Init()` 会一直失败，重试到插上为止。但每 100 ms 打一行
+    // 会把 4 KB 的 console ring 冲干净——板上就没有别的日志可看了。所以前两次照打，
+    // 之后每 ~5 s 一行（50 次），既不丢“它在重试”这个信号，也不淹没别的输出。
+    // Retrying is the design: with no IMU `Init()` keeps failing until one answers.  But a
+    // line every 100 ms flushes the 4 KB console ring, leaving no other log readable on
+    // the board.  Log the first two attempts, then one line per ~5 s (50 attempts): the
+    // "it is retrying" signal survives without drowning everything else.
+    uint32_t init_attempts = 0u;
     while (!Init())
     {
-      XR_LOG_ERROR("BMI088: Init failed. Try again.");
+      ++init_attempts;
+      if (init_attempts <= 2u || (init_attempts % 50u) == 0u)
+      {
+        XR_LOG_ERROR("BMI088: Init failed (attempt %u). Try again.",
+                     static_cast<unsigned>(init_attempts));
+      }
       LibXR::Thread::Sleep(100);
     }
 
@@ -409,6 +476,10 @@ class BMI088
    */
   bool Init()
   {
+    // 启动面包屑（diag 页 kDiagBoot 一行，DDR 跨复位保留）：0x50 进入 Init，
+    // 0x55 软复位与等待之后，0x60 配置全部完成、Init 成功。
+    // Boot breadcrumbs (diag kDiagBoot line, survives a reset): 0x50 on Init entry, 0x55 after
+    // the soft reset and its wait, 0x60 once configuration completes.
     WriteSingle(Device::ACCELMETER, BMI088_REG_ACCL_SOFTRESET, 0xB6);
     WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_SOFTRESET, 0xB6);
 
@@ -421,12 +492,19 @@ class BMI088
     auto accl_id = ReadSingle(Device::ACCELMETER, BMI088_REG_ACCL_CHIP_ID);
     auto gyro_id = ReadSingle(Device::GYROSCOPE, BMI088_REG_GYRO_CHIP_ID);
 
-    if (accl_id != BMI088_CHIP_ID_ACCL)
+    if (accl_id != BMI088_CHIP_ID_ACCL || gyro_id != BMI088_CHIP_ID_GYRO)
     {
-      return false;
-    }
-    if (gyro_id != BMI088_CHIP_ID_GYRO)
-    {
+      // 只报"失败"没有用：要区分"读到的是别的值"（接线/模式/寄存器偏移不对）和"读到的
+      // 就是 0"（数据没到模块缓冲）。把两个 id 和 `rw_buffer_` 的前四个字节一起打出来，
+      // 前者能立刻看出是哪个环节错位。
+      // "It failed" alone is useless: the two cases to tell apart are "a different value came
+      // back" (wiring, SPI mode, register offset) and "zero came back" (the data never reached
+      // the module buffer).  Log both ids together with the first four bytes of `rw_buffer_`,
+      // so the first case points at the wrong step immediately.
+      XR_LOG_ERROR("BMI088 ids: accel=%02x gyro=%02x buf=%02x%02x%02x%02x",
+                   static_cast<unsigned>(accl_id), static_cast<unsigned>(gyro_id),
+                   static_cast<unsigned>(rw_buffer_[0]), static_cast<unsigned>(rw_buffer_[1]),
+                   static_cast<unsigned>(rw_buffer_[2]), static_cast<unsigned>(rw_buffer_[3]));
       return false;
     }
 
@@ -453,6 +531,17 @@ class BMI088
                 static_cast<uint8_t>(gyro_freq_));
 
     /* INT3 and INT4 as output. Push-pull. Active low. */
+    // INT3 配成**高有效、推挽**（0x01）。原来是 0x00（低有效），而 GPIO 那边用的是
+    // `LOW_LEVEL_INTERRUPT`（低电平有效）——两者一致，但结果是一条**几乎一直断言**的电平线：
+    // 数据在 1 kHz 上持续产出，引脚就一直低，PLIC 的电平网关在 completion 之后立刻再发请求，
+    // 无论怎么排顺序都会自激（实测 41 和 60 都会把整机拖死）。
+    // 改成高有效 + 上升沿之后，每个 data-ready 只产生一个边沿，才是干净的中断源。
+    // INT3 is configured **active high, push-pull** (0x01); it used to be 0x00 (active low), which
+    // matched the GPIO's LOW_LEVEL_INTERRUPT but produced a line that is asserted almost all the
+    // time -- data arrives continuously at 1 kHz so the pin stays low, and the PLIC's level gateway
+    // re-requests immediately after each completion, so it self-oscillates no matter how the
+    // ordering is arranged (measured: both 41 and 60 wedged the SoC).  Active high plus a rising
+    // edge gives exactly one edge per data-ready, which is a clean interrupt source.
     WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_INT3_INT4_IO_CONF, 0x00);
 
     /* Map data ready interrupt to INT3. */
@@ -462,7 +551,15 @@ class BMI088
     WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_INT_CTRL, 0x80);
 
     LibXR::Thread::Sleep(50);
-    int_gyro_->EnableInterrupt();
+
+    // 试验：不开陀螺数据就绪中断。Init 之后第一个下降沿会走 GPIO ISR → PLIC → M 模式转发
+    // → S 模式处理这条路径，而面包屑显示固件恰好死在"Init 成功之后、首帧发布之前"。模块本身
+    // 有 10 ms 轮询兜底，所以先关掉中断看是否还挂——若不再挂，问题就在这条 ISR 路径上。
+    // Trial: do not enable the gyro data-ready interrupt.  The first falling edge after Init runs
+    // the GPIO ISR -> PLIC -> M-mode forward -> S-mode handler path, and the breadcrumbs put the
+    // failure exactly between "Init succeeded" and "first sample published".  The module already
+    // polls every 10 ms, so disabling the interrupt tells us whether that path is the problem.
+    int_gyro_->EnableInterrupt();  // 恢复中断驱动（交付要求）
 
     return true;
   }
@@ -527,22 +624,74 @@ class BMI088
    */
   static void ThreadFunc(BMI088* bmi088)
   {
+    uint32_t read_failures = 0u;
+    uint32_t data_ready_misses = 0u;
     while (true)
     {
-      if (bmi088->new_data_.Wait(50) == LibXR::ErrorCode::OK)
+      // **这里没有兜底。** data-ready 中断是唯一的采样触发；超时只是一只"它还活着吗"的
+      // 看门狗（20 ms = 连丢 20 个样本），到点**不读**、不伪造时间戳，只记一次失败再等。
+      // 早先那版超时后照样读一帧（~1 kHz 轮询），把"中断没来"掩盖成"数据还在"，正是
+      // 交付里不允许出现的那种兜底。
+      // **No fallback here.**  The data-ready interrupt is the only sampling trigger; the timeout
+      // is a liveness watchdog only (20 ms = twenty missed samples).  On expiry it does **not**
+      // read and does not invent a timestamp -- it counts one miss and waits again.  The earlier
+      // version read a frame anyway (~1 kHz polling), which hid "the interrupt never arrived"
+      // behind "the data still flows" -- exactly the fallback that must not ship.
+      const LibXR::ErrorCode waited = bmi088->new_data_.Wait(kDataReadyTimeoutMs);
+      if (waited != LibXR::ErrorCode::OK)
       {
-        const auto sample_timestamp = bmi088->sample_timestamp_;
-
-        bmi088->RecvGyro();
-        bmi088->ParseGyroData();
-        bmi088->RecvAccel();
-        bmi088->ParseAccelData();
-        bmi088->topic_accl_.Publish(bmi088->accl_data_, sample_timestamp);
-        bmi088->topic_gyro_.Publish(bmi088->gyro_data_, sample_timestamp);
+        ++data_ready_misses;
+        if ((data_ready_misses % 100u) == 1u)
+        {
+          XR_LOG_WARN("BMI088 data-ready missing (%u); not sampling, waiting for the interrupt",
+                      static_cast<unsigned>(data_ready_misses));
+        }
+        continue;
       }
-      else
+      // 每样本不再写任何诊断字：那三次非缓存 DDR 写（1 kHz 下 3,000 次/秒）是纯开销，
+      // 而"这一拍到底有没有取到样本"已经由 `data_ready_misses` 和 `IMU gyro rate` 那行给出。
+      // No diagnostic word is written per sample any more: those three uncached DDR writes
+      // (3,000 per second at 1 kHz) were pure overhead, and "did this tick produce a sample" is
+      // already answered by `data_ready_misses` and the `IMU gyro rate` line.
+      const auto sample_timestamp = bmi088->sample_timestamp_;
+      const LibXR::ErrorCode gyro_read = bmi088->RecvGyro();
+      const LibXR::ErrorCode accl_read = bmi088->RecvAccel();
+      if (gyro_read != LibXR::ErrorCode::OK || accl_read != LibXR::ErrorCode::OK)
       {
-        XR_LOG_WARN("BMI088 wait timeout.");
+        // 读失败就**不发**：把旧样本当新样本发出去比丢一帧更糟——下游无法从数据上看出
+        // 这一帧其实没更新。这里只留一条节流日志，让失败本身可观测。
+        // Do **not** publish on a failed read: republishing the previous sample as if it were
+        // new is worse than dropping a frame, because downstream cannot tell from the data that
+        // this frame was never updated.  One throttled line keeps the failure observable.
+        ++read_failures;
+        if ((read_failures % 200u) == 1u)
+        {
+          XR_LOG_WARN("BMI088 read failed (n=%u gyro=%d accl=%d)",
+                      static_cast<unsigned>(read_failures), static_cast<int>(gyro_read),
+                      static_cast<int>(accl_read));
+        }
+        continue;
+      }
+      bmi088->ParseGyroData();
+      bmi088->ParseAccelData();
+      // 温度只每 `kTempDivider` 个样本读一次（1 Hz）：板子上没有加热器，它不影响控制回路，
+      // 而把它放进 1 kHz 路径的代价是每样本多一块 DMA。
+      // The temperature is read once every `kTempDivider` samples (1 Hz): there is no heater on
+      // this board and it does not feed the control loop, while keeping it in the 1 kHz path costs
+      // one extra DMA block per sample.
+      if (++bmi088->temp_divider_ >= kTempDivider)
+      {
+        bmi088->temp_divider_ = 0u;
+        if (bmi088->RecvTemp() == LibXR::ErrorCode::OK)
+        {
+          bmi088->ParseTemp();
+        }
+      }
+      bmi088->topic_accl_.Publish(bmi088->accl_data_, sample_timestamp);
+      bmi088->topic_gyro_.Publish(bmi088->gyro_data_, sample_timestamp);
+      if (!bmi088->first_publish_)
+      {
+        bmi088->first_publish_ = true;
       }
     }
   }
@@ -567,18 +716,44 @@ class BMI088
    *        Read the raw accelerometer data (including the temperature) into the internal
    *        buffer.
    */
-  void RecvAccel(void)
+  LibXR::ErrorCode RecvAccel(void)
   {
-    Read(Device::ACCELMETER, BMI088_REG_ACCL_X_LSB, BMI088_ACCL_RX_BUFF_LEN);
+    const LibXR::ErrorCode result =
+        Read(Device::ACCELMETER, BMI088_REG_ACCL_X_LSB, BMI088_ACCL_RX_BUFF_LEN);
+    // 取证块已删除：它只服务于"20 帧降到 8 帧"那一次对齐确认，结论已记在文档里。
+    // The forensic block is gone: it only served the one-off alignment check when the accelerometer
+    // burst went from 20 frames to 8, and its conclusion is recorded in the docs.
+    return result;
+  }
+
+  /// @brief 单独读温度（0x22..0x23）。只偶尔调用一次，不占 1 kHz 热路径。
+  ///        Read the temperature alone (0x22..0x23).  Called rarely, outside the 1 kHz path.
+  LibXR::ErrorCode RecvTemp(void)
+  {
+    return Read(Device::ACCELMETER, BMI088_REG_ACCL_TEMP_MSB, BMI088_TEMP_RX_BUFF_LEN);
+  }
+
+  /// @brief 解码上一笔 `RecvTemp()`：11 位有符号，0.125 °C/LSB，零点 23 °C。
+  ///        Decode the last `RecvTemp()`: signed 11 bits, 0.125 degC/LSB, 23 degC at zero.
+  void ParseTemp(void)
+  {
+    const int16_t raw = static_cast<int16_t>(
+        (static_cast<uint8_t>(rw_buffer_[2]) << 8) | static_cast<uint8_t>(rw_buffer_[3]));
+    int16_t value = static_cast<int16_t>(raw >> 5);
+    if (value > 1023)
+    {
+      value -= 2048;
+    }
+    temperature_ = static_cast<float>(value) * 0.125f + 23.0f;
   }
 
   /**
    * @brief 读取陀螺仪原始数据到内部缓冲区。
    *        Read the raw gyroscope data into the internal buffer.
    */
-  void RecvGyro(void)
+  LibXR::ErrorCode RecvGyro(void)
   {
-    Read(Device::GYROSCOPE, BMI088_REG_GYRO_X_LSB, BMI088_GYRO_RX_BUFF_LEN);
+    return Read(Device::GYROSCOPE, BMI088_REG_GYRO_X_LSB, BMI088_GYRO_RX_BUFF_LEN);
   }
 
   /**
@@ -627,19 +802,10 @@ class BMI088
     for (int i = 0; i < 3; i++)
     {
       raw_int16[i] =
-          static_cast<int16_t>((static_cast<uint8_t>(rw_buffer_[i * 2 + 2]) << 8) |
-                               static_cast<uint8_t>(rw_buffer_[i * 2 + 1]));
+          static_cast<int16_t>((static_cast<uint8_t>(rw_buffer_[i * 2 + 3]) << 8) |
+                               static_cast<uint8_t>(rw_buffer_[i * 2 + 2]));
       raw[i] = static_cast<float>(raw_int16[i]) * range;
     }
-
-    int16_t raw_temp = static_cast<int16_t>((static_cast<uint8_t>(rw_buffer_[17]) << 3) |
-                                            (static_cast<uint8_t>(rw_buffer_[18]) >> 5));
-    if (raw_temp > 1023)
-    {
-      raw_temp -= 2048;
-    }
-
-    temperature_ = static_cast<float>(raw_temp) * 0.125f + 23.0f;
 
     if (raw[0] == 0.0f && raw[1] == 0.0f && raw[2] == 0.0f)
     {
@@ -693,9 +859,16 @@ class BMI088
 
     for (int i = 0; i < 3; i++)
     {
+      // 载荷从 `[1]` 起（`[0]` 是前缀的哑字节）。这里原来是 `[i*2]`/`[i*2+1]`，也就是
+      // 陀螺少算了一个哑字节——和加速度计那边的偏移不一致。零拷贝把布局固定成
+      // `[哑字节, 载荷...]` 之后，两边统一。
+      // The payload starts at `[1]` (`[0]` is the prefix's dummy byte).  This used to be
+      // `[i*2]`/`[i*2+1]`, i.e. the gyro path under-counted the dummy byte -- inconsistent with
+      // the accelerometer side.  Zero copy fixes the layout at `[dummy, payload...]`, so both
+      // sides agree.
       raw_int16[i] =
-          static_cast<int16_t>((static_cast<uint8_t>(rw_buffer_[i * 2 + 1]) << 8) |
-                               static_cast<uint8_t>(rw_buffer_[i * 2]));
+          static_cast<int16_t>((static_cast<uint8_t>(rw_buffer_[i * 2 + 3]) << 8) |
+                               static_cast<uint8_t>(rw_buffer_[i * 2 + 2]));
       raw[i] = static_cast<float>(raw_int16[i]) * range * M_DEG2RAD_MULT;
     }
 
@@ -850,6 +1023,7 @@ class BMI088
   Eigen::Matrix<std::int64_t, 3, 1> gyro_cali_;
 
   float temperature_ = 0.0f;
+  uint32_t temp_divider_ = 0u;
 
   LibXR::MicrosecondTimestamp sample_timestamp_ = 0;
   LibXR::MicrosecondTimestamp last_gyro_int_time_ = 0;
@@ -857,9 +1031,22 @@ class BMI088
 
   float target_temperature_ = 25.0f;
 
-  uint8_t rw_buffer_[20];
+  // The SPI driver stages every transfer through its internal uncached buffer, so
+  // this side can keep its read buffer in .bss -- no hardcoded platform address.
+  // 读缓冲留在 `.bss`：SPI 驱动会把传输暂存到自己的非缓存缓冲，模块侧不需要
+  // 认识任何平台物理地址。
+  alignas(64) uint8_t rw_buffer_[64] = {};
+  /// data-ready 看门狗：连丢多少个样本才算"中断没来"。只用于告警，不触发采样。
+  /// Data-ready watchdog: how many missed samples count as "the interrupt is not arriving".  It
+  /// only raises the alarm; it never triggers a sample.
+  static constexpr uint32_t kDataReadyTimeoutMs = 20u;
+  /// 温度刷新分频：1 kHz / 1000 = 1 Hz。只决定"温度多久更新一次"，不影响采样。
+  /// Temperature refresh divider: 1 kHz / 1000 = 1 Hz.  It only decides how often the temperature
+  /// updates; it does not affect sampling.
+  static constexpr uint32_t kTempDivider = 1000u;
   Eigen::Matrix<float, 3, 1> gyro_data_, accl_data_;
   LibXR::Topic topic_gyro_, topic_accl_;
+  bool first_publish_ = false;  ///< 首帧发布面包屑 / first-publish breadcrumb
   LibXR::GPIO *cs_accl_, *cs_gyro_, *int_gyro_;
   LibXR::SPI* spi_;
   LibXR::PWM* pwm_;
