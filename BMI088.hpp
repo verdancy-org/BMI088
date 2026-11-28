@@ -447,6 +447,10 @@ class BMI088
     }
 
     XR_LOG_PASS("BMI088: Init succeeded.");
+    XR_LOG_PASS("BMI088 gyro offset x=%f y=%f z=%f",
+                static_cast<double>(gyro_data_key_.data_.x()),
+                static_cast<double>(gyro_data_key_.data_.y()),
+                static_cast<double>(gyro_data_key_.data_.z()));
 
     // 加热 PWM 在温控定时任务启动前配置好
     // The heater PWM is configured before the temperature control task starts
@@ -872,17 +876,46 @@ class BMI088
       raw[i] = static_cast<float>(raw_int16[i]) * range * M_DEG2RAD_MULT;
     }
 
+    // An all-zero triple is an empty/failed transfer, not a valid 0 rad/s
+    // sample.  Keeping the previous gyro_data_ here makes the control loop
+    // chase a stale rate forever; publish zero instead and do not bias a
+    // calibration with the failed samples.
+    if (raw[0] == 0.0f && raw[1] == 0.0f && raw[2] == 0.0f)
+    {
+      if (!in_cali_)
+      {
+        gyro_data_.setZero();
+      }
+      return;
+    }
+
+    // One-time startup zero-rate calibration.  The database starts at zero
+    // and the module used to run with whatever static bias the part had; on
+    // this board gyro.z alone was ~1.3 rad/s, which saturates the yaw loop.
+    // Average the first second of valid samples while the surfaces are still
+    // parked, then subtract that bias from every later sample.
+    if (!startup_bias_ready_)
+    {
+      startup_bias_sum_ += Eigen::Matrix<float, 3, 1>(raw[0], raw[1], raw[2]);
+      ++startup_bias_samples_;
+      if (startup_bias_samples_ >= 1000u)
+      {
+        gyro_data_key_.data_ = startup_bias_sum_ / static_cast<float>(startup_bias_samples_);
+        gyro_data_key_.Set(gyro_data_key_.data_);
+        startup_bias_ready_ = true;
+        XR_LOG_ERROR("BMI088 startup gyro bias x=%f y=%f z=%f",
+                     static_cast<double>(gyro_data_key_.data_.x()),
+                     static_cast<double>(gyro_data_key_.data_.y()),
+                     static_cast<double>(gyro_data_key_.data_.z()));
+      }
+    }
+
     if (in_cali_)
     {
       gyro_cali_.data()[0] += raw_int16[0];
       gyro_cali_.data()[1] += raw_int16[1];
       gyro_cali_.data()[2] += raw_int16[2];
       cali_counter_++;
-    }
-
-    if (raw[0] == 0.0f && raw[1] == 0.0f && raw[2] == 0.0f)
-    {
-      return;
     }
 
     gyro_data_ = rotation_ * Eigen::Matrix<float, 3, 1>(
@@ -1020,6 +1053,9 @@ class BMI088
 
   bool in_cali_ = false;
   uint32_t cali_counter_ = 0;
+  Eigen::Matrix<float, 3, 1> startup_bias_sum_ = Eigen::Matrix<float, 3, 1>::Zero();
+  uint32_t startup_bias_samples_ = 0;
+  bool startup_bias_ready_ = false;
   Eigen::Matrix<std::int64_t, 3, 1> gyro_cali_;
 
   float temperature_ = 0.0f;
