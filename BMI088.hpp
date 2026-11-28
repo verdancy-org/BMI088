@@ -877,16 +877,15 @@ class BMI088
 
     for (int i = 0; i < 3; i++)
     {
-      // 载荷从 `[1]` 起（`[0]` 是前缀的哑字节）。这里原来是 `[i*2]`/`[i*2+1]`，也就是
-      // 陀螺少算了一个哑字节——和加速度计那边的偏移不一致。零拷贝把布局固定成
-      // `[哑字节, 载荷...]` 之后，两边统一。
-      // The payload starts at `[1]` (`[0]` is the prefix's dummy byte).  This used to be
-      // `[i*2]`/`[i*2+1]`, i.e. the gyro path under-counted the dummy byte -- inconsistent with
-      // the accelerometer side.  Zero copy fixes the layout at `[dummy, payload...]`, so both
-      // sides agree.
+      // 陀螺 SPI 读没有额外的 dummy：`[0]` 是地址阶段的哑字节，载荷从 `[1]` 开始；
+      // 加速度计在地址之后还多一个 dummy，载荷从 `[2]` 开始。这里陀螺必须用 `[1]`/`[2]`，
+      // 不能用加速度计的 `[2]`/`[3]`。
+      // The gyro SPI read has no extra dummy: `[0]` is the address-phase dummy and the
+      // payload starts at `[1]`; the accelerometer sends one more dummy, so its payload starts
+      // at `[2]`.  The gyro must use `[1]`/`[2]`, not the accelerometer's `[2]`/`[3]`.
       raw_int16[i] =
-          static_cast<int16_t>((static_cast<uint8_t>(rw_buffer_[i * 2 + 3]) << 8) |
-                               static_cast<uint8_t>(rw_buffer_[i * 2 + 2]));
+          static_cast<int16_t>((static_cast<uint8_t>(rw_buffer_[i * 2 + 2]) << 8) |
+                               static_cast<uint8_t>(rw_buffer_[i * 2 + 1]));
       raw[i] = static_cast<float>(raw_int16[i]) * range * M_DEG2RAD_MULT;
     }
 
