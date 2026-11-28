@@ -422,7 +422,7 @@ class BMI088
         },
         this);
 
-    int_gyro_->SetConfig({.direction = LibXR::GPIO::Direction::FALL_INTERRUPT,
+    int_gyro_->SetConfig({.direction = LibXR::GPIO::Direction::RISING_INTERRUPT,
                           .pull = LibXR::GPIO::Pull::NONE});
 
     int_gyro_->RegisterCallback(gyro_int_cb);
@@ -534,7 +534,7 @@ class BMI088
     WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_BANDWIDTH,
                 static_cast<uint8_t>(gyro_freq_));
 
-    /* INT3 and INT4 as output. Push-pull. Active low. */
+    /* INT3 and INT4 as output. Push-pull. Active high. */
     // INT3 配成**高有效、推挽**（0x01）。原来是 0x00（低有效），而 GPIO 那边用的是
     // `LOW_LEVEL_INTERRUPT`（低电平有效）——两者一致，但结果是一条**几乎一直断言**的电平线：
     // 数据在 1 kHz 上持续产出，引脚就一直低，PLIC 的电平网关在 completion 之后立刻再发请求，
@@ -546,7 +546,7 @@ class BMI088
     // re-requests immediately after each completion, so it self-oscillates no matter how the
     // ordering is arranged (measured: both 41 and 60 wedged the SoC).  Active high plus a rising
     // edge gives exactly one edge per data-ready, which is a clean interrupt source.
-    WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_INT3_INT4_IO_CONF, 0x00);
+    WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_INT3_INT4_IO_CONF, 0x01);
 
     /* Map data ready interrupt to INT3. */
     WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_INT3_INT4_IO_MAP, 0x01);
