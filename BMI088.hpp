@@ -659,8 +659,23 @@ class BMI088
       // already answered by `data_ready_misses` and the `IMU gyro rate` line.
       const auto sample_timestamp = bmi088->sample_timestamp_;
       const LibXR::ErrorCode gyro_read = bmi088->RecvGyro();
+      if (gyro_read != LibXR::ErrorCode::OK)
+      {
+        ++read_failures;
+        if ((read_failures % 200u) == 1u)
+        {
+          XR_LOG_WARN("BMI088 read failed (n=%u gyro=%d)",
+                      static_cast<unsigned>(read_failures), static_cast<int>(gyro_read));
+        }
+        continue;
+      }
+      // Parse the gyro before the accelerometer read: both transfers use the
+      // same rw_buffer_, so parsing after RecvAccel() would decode accelerometer
+      // bytes as angular rate.
+      bmi088->ParseGyroData();
+
       const LibXR::ErrorCode accl_read = bmi088->RecvAccel();
-      if (gyro_read != LibXR::ErrorCode::OK || accl_read != LibXR::ErrorCode::OK)
+      if (accl_read != LibXR::ErrorCode::OK)
       {
         // 读失败就**不发**：把旧样本当新样本发出去比丢一帧更糟——下游无法从数据上看出
         // 这一帧其实没更新。这里只留一条节流日志，让失败本身可观测。
@@ -676,7 +691,6 @@ class BMI088
         }
         continue;
       }
-      bmi088->ParseGyroData();
       bmi088->ParseAccelData();
       // 温度只每 `kTempDivider` 个样本读一次（1 Hz）：板子上没有加热器，它不影响控制回路，
       // 而把它放进 1 kHz 路径的代价是每样本多一块 DMA。
@@ -889,27 +903,6 @@ class BMI088
       return;
     }
 
-    // One-time startup zero-rate calibration.  The database starts at zero
-    // and the module used to run with whatever static bias the part had; on
-    // this board gyro.z alone was ~1.3 rad/s, which saturates the yaw loop.
-    // Average the first second of valid samples while the surfaces are still
-    // parked, then subtract that bias from every later sample.
-    if (!startup_bias_ready_)
-    {
-      startup_bias_sum_ += Eigen::Matrix<float, 3, 1>(raw[0], raw[1], raw[2]);
-      ++startup_bias_samples_;
-      if (startup_bias_samples_ >= 1000u)
-      {
-        gyro_data_key_.data_ = startup_bias_sum_ / static_cast<float>(startup_bias_samples_);
-        gyro_data_key_.Set(gyro_data_key_.data_);
-        startup_bias_ready_ = true;
-        XR_LOG_ERROR("BMI088 startup gyro bias x=%f y=%f z=%f",
-                     static_cast<double>(gyro_data_key_.data_.x()),
-                     static_cast<double>(gyro_data_key_.data_.y()),
-                     static_cast<double>(gyro_data_key_.data_.z()));
-      }
-    }
-
     if (in_cali_)
     {
       gyro_cali_.data()[0] += raw_int16[0];
@@ -1053,9 +1046,6 @@ class BMI088
 
   bool in_cali_ = false;
   uint32_t cali_counter_ = 0;
-  Eigen::Matrix<float, 3, 1> startup_bias_sum_ = Eigen::Matrix<float, 3, 1>::Zero();
-  uint32_t startup_bias_samples_ = 0;
-  bool startup_bias_ready_ = false;
   Eigen::Matrix<std::int64_t, 3, 1> gyro_cali_;
 
   float temperature_ = 0.0f;
