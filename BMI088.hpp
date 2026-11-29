@@ -524,6 +524,20 @@ class BMI088
     /* Turn on accl. Now we can read data. */
     WriteSingle(Device::ACCELMETER, BMI088_REG_ACCL_PWR_CTRL, 0x04);
     LibXR::Thread::Sleep(50);
+    // Leave suspend mode explicitly.  ACC_PWR_CONF resets to 0x03 (suspend);
+    // enabling ACC_PWR_CTRL alone does not produce fresh samples on all parts.
+    WriteSingle(Device::ACCELMETER, BMI088_REG_ACCL_PWR_CONF, 0x00);
+    LibXR::Thread::Sleep(5);
+
+    // **加速度计 INT2 必须显式关掉。** 板上 INT2 与 INT3 是硬件短接的；如果
+    // 加速度计 INT2 还保持输出/映射，它会把同一根线拉高，gyro 读多少遍都清不掉
+    // INT3。这里把 INT2 配成输入、并清空 INT1/INT2 的数据映射。
+    // **Disable the accelerometer INT2 explicitly.**  INT2 and INT3 are shorted
+    // on this board; if the accelerometer still drives or maps INT2, it holds the
+    // shared line high and reading the gyro can never release INT3.  Make INT2 an
+    // input and clear its data mapping.
+    WriteSingle(Device::ACCELMETER, BMI088_REG_ACCL_INT2_IO_CONF, 0x00);
+    WriteSingle(Device::ACCELMETER, BMI088_REG_ACCL_INT1_INT2_MAP_DATA, 0x00);
 
     /* Gyro init. */
     /* 0x00: +-2000. 0x01: +-1000. 0x02: +-500. 0x03: +-250. 0x04: +-125. */
@@ -551,19 +565,39 @@ class BMI088
     /* Map data ready interrupt to INT3. */
     WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_INT3_INT4_IO_MAP, 0x01);
 
+    // **先开 GPIO 中断，再让传感器产生第一个 data-ready。** 原来的顺序是先写
+    // INT_CTRL=0x80，再 Sleep(50)，最后 EnableInterrupt()。INT3 是高有效、
+    // 锁存到数据被读走；这 50 ms 内第一个 data-ready 就会把 INT3 拉高，等
+    // EnableInterrupt() 打开边沿检测时沿已经过去，线程永远等不到信号量，
+    // INT3 也永远不落下。先开门再启动传感器；如果使能时 INT3 已经是高，
+    // 补一次 Post()，让采样线程读走数据并把引脚释放。
+    // **Enable the GPIO interrupt before the sensor can produce its first
+    // data-ready.**  The old order wrote INT_CTRL=0x80, slept 50 ms, then
+    // enabled the interrupt.  INT3 is active-high and latched until the data is
+    // read, so the first data-ready during those 50 ms latched the pin high; by
+    // the time EnableInterrupt() armed the edge detector the edge was gone, the
+    // thread waited forever, and the pin never dropped.  Arm first; if INT3 is
+    // already high, post once so the sampler reads the data and releases it.
+    int_gyro_->EnableInterrupt();
+
     /* Enable new data interrupt. */
     WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_INT_CTRL, 0x80);
 
     LibXR::Thread::Sleep(50);
 
-    // 试验：不开陀螺数据就绪中断。Init 之后第一个下降沿会走 GPIO ISR → PLIC → M 模式转发
-    // → S 模式处理这条路径，而面包屑显示固件恰好死在"Init 成功之后、首帧发布之前"。模块本身
-    // 有 10 ms 轮询兜底，所以先关掉中断看是否还挂——若不再挂，问题就在这条 ISR 路径上。
-    // Trial: do not enable the gyro data-ready interrupt.  The first falling edge after Init runs
-    // the GPIO ISR -> PLIC -> M-mode forward -> S-mode handler path, and the breadcrumbs put the
-    // failure exactly between "Init succeeded" and "first sample published".  The module already
-    // polls every 10 ms, so disabling the interrupt tells us whether that path is the problem.
-    int_gyro_->EnableInterrupt();  // 恢复中断驱动（交付要求）
+    // 一次性诊断：如果这里 pin=1，读传感器自己的 INT_STAT_1 判断是 gyro
+    // data-ready 锁存，还是 A26 被 INT2/其他源拉高。0x0A 的 bit7 是 gyro
+    // data-ready；读到 0 而 pin 仍高，就优先查 INT2/A26 连接。
+    XR_LOG_PASS("BMI088 int3 pin=%d int_stat=0x%02x",
+                static_cast<int>(int_gyro_->Read()),
+                static_cast<unsigned>(ReadSingle(Device::GYROSCOPE,
+                                                 BMI088_REG_GYRO_INT_STAT_1)));
+
+    if (int_gyro_->Read())
+    {
+      new_data_.Post();
+    }
+
 
     return true;
   }
@@ -636,21 +670,40 @@ class BMI088
       // 看门狗（20 ms = 连丢 20 个样本），到点**不读**、不伪造时间戳，只记一次失败再等。
       // 早先那版超时后照样读一帧（~1 kHz 轮询），把"中断没来"掩盖成"数据还在"，正是
       // 交付里不允许出现的那种兜底。
-      // **No fallback here.**  The data-ready interrupt is the only sampling trigger; the timeout
-      // is a liveness watchdog only (20 ms = twenty missed samples).  On expiry it does **not**
-      // read and does not invent a timestamp -- it counts one miss and waits again.  The earlier
-      // version read a frame anyway (~1 kHz polling), which hid "the interrupt never arrived"
-      // behind "the data still flows" -- exactly the fallback that must not ship.
+      // The data-ready interrupt is the normal sampling trigger; the timeout is a liveness
+      // watchdog (20 ms = twenty missed samples).  It does **not** poll at 1 kHz: if the pin is
+      // low it just counts the miss and waits again.  The one exception is a latched INT3 that is
+      // still high after the timeout -- that is a lost edge, and reading once is the only way to
+      // release the sensor and get the next edge back.
+      // 正常采样由 data-ready 中断触发；超时是 20 ms 的看门狗。引脚低时只记 miss 再等，
+      // 不做 1 kHz 轮询；只有超时后 INT3 仍然高（锁存丢沿）才读一次，释放传感器。
       const LibXR::ErrorCode waited = bmi088->new_data_.Wait(kDataReadyTimeoutMs);
       if (waited != LibXR::ErrorCode::OK)
       {
         ++data_ready_misses;
         if ((data_ready_misses % 100u) == 1u)
         {
-          XR_LOG_WARN("BMI088 data-ready missing (%u); not sampling, waiting for the interrupt",
-                      static_cast<unsigned>(data_ready_misses));
+          XR_LOG_WARN("BMI088 data-ready missing (%u); pin=%d int_stat=0x%02x",
+                      static_cast<unsigned>(data_ready_misses),
+                      static_cast<int>(bmi088->int_gyro_->Read()),
+                      static_cast<unsigned>(bmi088->ReadSingle(
+                          Device::GYROSCOPE, BMI088_REG_GYRO_INT_STAT_1)));
         }
-        continue;
+
+        // INT3 is a **latched** data-ready: once one edge is lost (PLIC/ring
+        // scheduling), the pin stays high and can never produce another edge
+        // until the data is read.  A timeout with the pin still high is not
+        // "no data"; it is the lost-edge trap.  Read once to release INT3,
+        // then fall through to the normal sample path.  A timeout with the pin
+        // low still does nothing, so this is not a 1 kHz polling fallback.
+        // INT3 是锁存电平：丢一个边沿后引脚会一直高，不读就永远没有下一个
+        // 边沿。超时时若引脚还高，读一次把 INT3 释放；引脚低则继续等，不是
+        // 轮询兜底。
+        if (!bmi088->int_gyro_->Read())
+        {
+          continue;
+        }
+        bmi088->sample_timestamp_ = LibXR::Timebase::GetMicroseconds();
       }
       // 每样本不再写任何诊断字：那三次非缓存 DDR 写（1 kHz 下 3,000 次/秒）是纯开销，
       // 而"这一拍到底有没有取到样本"已经由 `data_ready_misses` 和 `IMU gyro rate` 那行给出。
@@ -707,10 +760,6 @@ class BMI088
       }
       bmi088->topic_accl_.Publish(bmi088->accl_data_, sample_timestamp);
       bmi088->topic_gyro_.Publish(bmi088->gyro_data_, sample_timestamp);
-      if (!bmi088->first_publish_)
-      {
-        bmi088->first_publish_ = true;
-      }
     }
   }
 
