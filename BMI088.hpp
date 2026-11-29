@@ -271,6 +271,29 @@ class BMI088
   }
 
   /**
+   * @brief 按“引脚 → gyro 状态 → 再引脚 → 再状态 → accel 状态 → 引脚”的顺序采样，
+   *        用来区分读清、锁存和接错线。
+   *        Sample pin -> gyro status -> pin -> status again -> accel status -> pin,
+   *        so a read-to-clear flag, a latched pin and a wrong line are distinguishable.
+   * @return 最后一次采到的 A26 电平。
+   *         The last A26 level sampled.
+   */
+  bool LogIntDiag(const char* where)
+  {
+    const bool pin0 = int_gyro_->Read();
+    const uint8_t gyro0 = ReadSingle(Device::GYROSCOPE, BMI088_REG_GYRO_INT_STAT_1);
+    const bool pin1 = int_gyro_->Read();
+    const uint8_t gyro1 = ReadSingle(Device::GYROSCOPE, BMI088_REG_GYRO_INT_STAT_1);
+    const uint8_t accel0 = ReadSingle(Device::ACCELMETER, BMI088_REG_ACCL_INT_STAT_1);
+    const bool pin2 = int_gyro_->Read();
+    XR_LOG_WARN("BMI088 int(%s) pin0=%d gyro0=0x%02x pin1=%d gyro1=0x%02x accel=0x%02x pin2=%d",
+                where, static_cast<int>(pin0), static_cast<unsigned>(gyro0),
+                static_cast<int>(pin1), static_cast<unsigned>(gyro1),
+                static_cast<unsigned>(accel0), static_cast<int>(pin2));
+    return pin2;
+  }
+
+  /**
    * @brief 从起始寄存器连续读取 len 字节到内部缓冲区。
    *        Read len bytes from the start register into the internal buffer.
    *
@@ -539,6 +562,13 @@ class BMI088
     WriteSingle(Device::ACCELMETER, BMI088_REG_ACCL_INT2_IO_CONF, 0x00);
     WriteSingle(Device::ACCELMETER, BMI088_REG_ACCL_INT1_INT2_MAP_DATA, 0x00);
 
+    // 回读，确认 INT2 真的被配成输入、映射真的清掉；写失败时这里会暴露。
+    XR_LOG_PASS("BMI088 int cfg: accel_int2=0x%02x accel_map=0x%02x",
+                static_cast<unsigned>(
+                    ReadSingle(Device::ACCELMETER, BMI088_REG_ACCL_INT2_IO_CONF)),
+                static_cast<unsigned>(ReadSingle(
+                    Device::ACCELMETER, BMI088_REG_ACCL_INT1_INT2_MAP_DATA)));
+
     /* Gyro init. */
     /* 0x00: +-2000. 0x01: +-1000. 0x02: +-500. 0x03: +-250. 0x04: +-125. */
     WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_RANGE,
@@ -585,13 +615,9 @@ class BMI088
 
     LibXR::Thread::Sleep(50);
 
-    // 一次性诊断：如果这里 pin=1，读传感器自己的 INT_STAT_1 判断是 gyro
-    // data-ready 锁存，还是 A26 被 INT2/其他源拉高。0x0A 的 bit7 是 gyro
-    // data-ready；读到 0 而 pin 仍高，就优先查 INT2/A26 连接。
-    XR_LOG_PASS("BMI088 int3 pin=%d int_stat=0x%02x",
-                static_cast<int>(int_gyro_->Read()),
-                static_cast<unsigned>(ReadSingle(Device::GYROSCOPE,
-                                                 BMI088_REG_GYRO_INT_STAT_1)));
+    // 一次性诊断：如果这里 pin=1，按“引脚→状态→引脚”的顺序判断是 gyro
+    // data-ready 锁存、读清，还是 A26 被 INT2/其他源拉高。
+    (void)LogIntDiag("init");
 
     if (int_gyro_->Read())
     {
@@ -681,13 +707,16 @@ class BMI088
       if (waited != LibXR::ErrorCode::OK)
       {
         ++data_ready_misses;
+        bool pin_high = false;
         if ((data_ready_misses % 100u) == 1u)
         {
-          XR_LOG_WARN("BMI088 data-ready missing (%u); pin=%d int_stat=0x%02x",
-                      static_cast<unsigned>(data_ready_misses),
-                      static_cast<int>(bmi088->int_gyro_->Read()),
-                      static_cast<unsigned>(bmi088->ReadSingle(
-                          Device::GYROSCOPE, BMI088_REG_GYRO_INT_STAT_1)));
+          XR_LOG_WARN("BMI088 data-ready missing (%u)",
+                      static_cast<unsigned>(data_ready_misses));
+          pin_high = bmi088->LogIntDiag("timeout");
+        }
+        else
+        {
+          pin_high = bmi088->int_gyro_->Read();
         }
 
         // INT3 is a **latched** data-ready: once one edge is lost (PLIC/ring
@@ -699,7 +728,7 @@ class BMI088
         // INT3 是锁存电平：丢一个边沿后引脚会一直高，不读就永远没有下一个
         // 边沿。超时时若引脚还高，读一次把 INT3 释放；引脚低则继续等，不是
         // 轮询兜底。
-        if (!bmi088->int_gyro_->Read())
+        if (!pin_high)
         {
           continue;
         }
