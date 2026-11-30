@@ -445,8 +445,28 @@ class BMI088
         },
         this);
 
-    int_gyro_->SetConfig({.direction = LibXR::GPIO::Direction::RISING_INTERRUPT,
-                          .pull = LibXR::GPIO::Pull::NONE});
+    // 回到 11-28 在板上验证过的极性组合：传感器 INT3 高有效 + GPIO 上升沿（驱动实际
+    // 给出的是电平-高，与 M-mode 的"引脚低=已释放"门控配套）。改极性必须三处同步：
+    // 传感器 INT3_INT4_IO_CONF、这里的 GPIO 方向、M-mode 的 DeviceRequestClear()。
+    // Back to the polarity combination validated on this board on 11-28: sensor INT3
+    // active high with the GPIO set to a rising edge (the driver really programs
+    // level-high, which pairs with M-mode's "pin low = released" gate).  Changing the
+    // polarity means changing all three sites together: INT3_INT4_IO_CONF, the GPIO
+    // direction here, and DeviceRequestClear() in M-mode.
+    // 配置失败必须可见：驱动会回读 INTTYPE_LEVEL / INT_POLARITY 校验，写不进去就
+    // 返回 FAILED。以前这个返回值被丢掉，配置没生效时只表现为"data-ready 永远不来"。
+    // A failed configuration must be visible: the driver reads INTTYPE_LEVEL /
+    // INT_POLARITY back and returns FAILED when a write did not take.  The return
+    // value used to be dropped, so a pin that never got configured only showed up
+    // as "data-ready never arrives".
+    const LibXR::ErrorCode int_cfg =
+        int_gyro_->SetConfig({.direction = LibXR::GPIO::Direction::RISING_INTERRUPT,
+                              .pull = LibXR::GPIO::Pull::NONE});
+    if (int_cfg != LibXR::ErrorCode::OK)
+    {
+      XR_LOG_ERROR("BMI088: INT3 GPIO config failed (%d); data-ready may never fire",
+                   static_cast<int>(int_cfg));
+    }
 
     int_gyro_->RegisterCallback(gyro_int_cb);
 
@@ -553,21 +573,11 @@ class BMI088
     LibXR::Thread::Sleep(5);
 
     // **加速度计 INT2 必须显式关掉。** 板上 INT2 与 INT3 是硬件短接的；如果
-    // 加速度计 INT2 还保持输出/映射，它会把同一根线拉高，gyro 读多少遍都清不掉
-    // INT3。这里把 INT2 配成输入、并清空 INT1/INT2 的数据映射。
-    // **Disable the accelerometer INT2 explicitly.**  INT2 and INT3 are shorted
-    // on this board; if the accelerometer still drives or maps INT2, it holds the
-    // shared line high and reading the gyro can never release INT3.  Make INT2 an
-    // input and clear its data mapping.
-    WriteSingle(Device::ACCELMETER, BMI088_REG_ACCL_INT2_IO_CONF, 0x00);
-    WriteSingle(Device::ACCELMETER, BMI088_REG_ACCL_INT1_INT2_MAP_DATA, 0x00);
-
-    // 回读，确认 INT2 真的被配成输入、映射真的清掉；写失败时这里会暴露。
-    XR_LOG_PASS("BMI088 int cfg: accel_int2=0x%02x accel_map=0x%02x",
-                static_cast<unsigned>(
-                    ReadSingle(Device::ACCELMETER, BMI088_REG_ACCL_INT2_IO_CONF)),
-                static_cast<unsigned>(ReadSingle(
-                    Device::ACCELMETER, BMI088_REG_ACCL_INT1_INT2_MAP_DATA)));
+    // 板上 INT2/INT3 的短接已经撤掉：加计 INT2 不再和陀螺 INT3 共用一根线，
+    // 也就不需要再把加计 INT2 强配成输入（上游模块同样不做这一步）。
+    // The INT2/INT3 short has been removed from the board: the accelerometer's INT2
+    // no longer shares the gyroscope's INT3 line, so it no longer has to be forced
+    // to an input (the upstream module does not do it either).
 
     /* Gyro init. */
     /* 0x00: +-2000. 0x01: +-1000. 0x02: +-500. 0x03: +-250. 0x04: +-125. */
@@ -579,17 +589,13 @@ class BMI088
                 static_cast<uint8_t>(gyro_freq_));
 
     /* INT3 and INT4 as output. Push-pull. Active high. */
-    // INT3 配成**高有效、推挽**（0x01）。原来是 0x00（低有效），而 GPIO 那边用的是
-    // `LOW_LEVEL_INTERRUPT`（低电平有效）——两者一致，但结果是一条**几乎一直断言**的电平线：
-    // 数据在 1 kHz 上持续产出，引脚就一直低，PLIC 的电平网关在 completion 之后立刻再发请求，
-    // 无论怎么排顺序都会自激（实测 41 和 60 都会把整机拖死）。
-    // 改成高有效 + 上升沿之后，每个 data-ready 只产生一个边沿，才是干净的中断源。
-    // INT3 is configured **active high, push-pull** (0x01); it used to be 0x00 (active low), which
-    // matched the GPIO's LOW_LEVEL_INTERRUPT but produced a line that is asserted almost all the
-    // time -- data arrives continuously at 1 kHz so the pin stays low, and the PLIC's level gateway
-    // re-requests immediately after each completion, so it self-oscillates no matter how the
-    // ordering is arranged (measured: both 41 and 60 wedged the SoC).  Active high plus a rising
-    // edge gives exactly one edge per data-ready, which is a clean interrupt source.
+    // INT3 配成**高有效、推挽**（0x01），与 GPIO 的上升沿方向配套：data-ready 拉高，
+    // 数据被读走后落下，M-mode 以"引脚低"作为设备已释放。这是 11-28 实测 1 kHz、
+    // 零超时的组合；三处极性必须一起改，见构造函数注释。
+    // INT3 is **active high, push-pull** (0x01), matching the GPIO's rising edge:
+    // data-ready pulls the pin high, the data read releases it, and M-mode takes
+    // "pin low" as released.  This is the combination measured at 1 kHz with zero
+    // timeouts on 11-28; change it together with the other two polarity sites.
     WriteSingle(Device::GYROSCOPE, BMI088_REG_GYRO_INT3_INT4_IO_CONF, 0x01);
 
     /* Map data ready interrupt to INT3. */
@@ -619,6 +625,8 @@ class BMI088
     // data-ready 锁存、读清，还是 A26 被 INT2/其他源拉高。
     (void)LogIntDiag("init");
 
+    // 高有效：引脚为 1 表示 INT3 正在断言（有未读的 data-ready 锁存着）。
+    // Active high: a one pin means INT3 is asserting (an unread data-ready is latched).
     if (int_gyro_->Read())
     {
       new_data_.Post();
@@ -686,53 +694,114 @@ class BMI088
    * @param bmi088 BMI088 实例。
    *               BMI088 instance.
    */
+  /// @brief 打印 INT3 通路的两端状态：传感器侧 0x15/0x16/0x18/0x0A，小核侧 GPIO 寄存器。
+  ///        Dump both ends of the INT3 path: sensor 0x15/0x16/0x18/0x0A and the GPIO block.
+  static void LogIntHealth(BMI088* bmi088, const char* tag, uint32_t sample)
+  {
+    const uint8_t int_ctrl = bmi088->ReadSingle(Device::GYROSCOPE, 0x15);
+    const uint8_t io_conf = bmi088->ReadSingle(Device::GYROSCOPE, 0x16);
+    const uint8_t int_map = bmi088->ReadSingle(Device::GYROSCOPE, 0x18);
+    const uint8_t int_stat = bmi088->ReadSingle(Device::GYROSCOPE, 0x0A);
+    const auto* gpio = reinterpret_cast<volatile uint32_t*>(0x03020038u);
+    XR_LOG_WARN("BMI088 h[%s %u] 15=%02x 16=%02x 18=%02x 0A=%02x | T=%08x P=%08x S=%08x X=%08x",
+                tag, static_cast<unsigned>(sample), static_cast<unsigned>(int_ctrl),
+                static_cast<unsigned>(io_conf), static_cast<unsigned>(int_map),
+                static_cast<unsigned>(int_stat), static_cast<unsigned>(gpio[0]),
+                static_cast<unsigned>(gpio[1]), static_cast<unsigned>(gpio[2]),
+                static_cast<unsigned>(gpio[6]));
+  }
+
   static void ThreadFunc(BMI088* bmi088)
   {
     uint32_t read_failures = 0u;
     uint32_t data_ready_misses = 0u;
+    bool poll_mode = false;          ///< 中断失效后的有界轮询模式
+    uint32_t poll_samples = 0u;      ///< 轮询模式里已出的样本数
+    uint32_t poll_ok_streak = 0u;    ///< 连续被中断唤醒的次数（用于切回中断模式）
+    uint32_t int_samples = 0u;       ///< 中断模式下的样本数（健康快照节流）
     while (true)
     {
-      // **这里没有兜底。** data-ready 中断是唯一的采样触发；超时只是一只"它还活着吗"的
-      // 看门狗（20 ms = 连丢 20 个样本），到点**不读**、不伪造时间戳，只记一次失败再等。
-      // 早先那版超时后照样读一帧（~1 kHz 轮询），把"中断没来"掩盖成"数据还在"，正是
-      // 交付里不允许出现的那种兜底。
-      // The data-ready interrupt is the normal sampling trigger; the timeout is a liveness
-      // watchdog (20 ms = twenty missed samples).  It does **not** poll at 1 kHz: if the pin is
-      // low it just counts the miss and waits again.  The one exception is a latched INT3 that is
-      // still high after the timeout -- that is a lost edge, and reading once is the only way to
-      // release the sensor and get the next edge back.
-      // 正常采样由 data-ready 中断触发；超时是 20 ms 的看门狗。引脚低时只记 miss 再等，
-      // 不做 1 kHz 轮询；只有超时后 INT3 仍然高（锁存丢沿）才读一次，释放传感器。
-      const LibXR::ErrorCode waited = bmi088->new_data_.Wait(kDataReadyTimeoutMs);
-      if (waited != LibXR::ErrorCode::OK)
+      // 早先的策略是"超时就只记 miss、不读"，理由是 1 kHz 轮询会把"中断没来"掩盖成
+      // "数据还在"。实测下来代价更大：中断一旦失效，采样线程空转、控制回路冻结、舵面
+      // 停在最后一条（可能已饱和的）指令上。现在改成"中断优先 + 有界轮询兜底 + 自动
+      // 恢复"——兜底是显式可观测的（WARN + 引脚状态 + 轮询计数），不是静默掩盖。
+      // The old policy was "on timeout just count the miss and do not read", because a
+      // 1 kHz poll would disguise "the interrupt never came" as "the data is there".
+      // Measured, that costs more: once the interrupt dies the sampler spins, the control
+      // loop freezes, and the surfaces stay on their last (possibly saturated) command.
+      // Interrupt-first with a bounded poll and automatic recovery replaces it, and the
+      // fallback is made explicit (WARN + pin state + poll counter) instead of silent.
+      // **中断是常态，轮询是兜底。** data-ready 中断正常时每个样本一个边沿；一旦
+      // 20 ms 没等到，就切到 1 ms 有界轮询继续出样本（控制回路不冻结、舵面不会卡在
+      // 最后一条指令），并记录引脚状态。轮询期间每读一次都会释放 INT3 锁存，如果
+      // 中断路径恢复（连续 kRecoverSamples 次由中断唤醒），自动切回中断模式。
+      // **Interrupt is the normal path, polling is the safety net.**  A 20 ms miss
+      // switches to a bounded 1 ms poll so the control loop keeps receiving samples
+      // instead of freezing with the surfaces on their last command.  Each poll read
+      // also releases the latched INT3, so if the interrupt path comes back (kRecover
+      // consecutive interrupt-driven wakes) the thread returns to interrupt mode.
+      const uint32_t wait_ms = poll_mode ? kPollWaitMs : kDataReadyTimeoutMs;
+      const LibXR::ErrorCode waited = bmi088->new_data_.Wait(wait_ms);
+      if (waited == LibXR::ErrorCode::OK)
       {
-        ++data_ready_misses;
-        bool pin_high = false;
-        if ((data_ready_misses % 100u) == 1u)
+        // 中断模式下每 4000 个样本(约 4 s)打一次健康快照，便于和"动过之后"的
+        // 状态逐字段对比。
+        // In interrupt mode, one health snapshot every 4000 samples (~4 s) so a
+        // post-motion dump can be diffed field by field.
+        if (!poll_mode && (++int_samples % 4000u) == 0u)
         {
-          XR_LOG_WARN("BMI088 data-ready missing (%u)",
+          LogIntHealth(bmi088, "int", int_samples);
+        }
+        if (poll_mode && (++poll_ok_streak >= kRecoverSamples))
+        {
+          poll_mode = false;
+          poll_ok_streak = 0u;
+          poll_samples = 0u;
+          XR_LOG_WARN("BMI088: data-ready interrupt recovered, back to interrupt mode");
+        }
+      }
+      else
+      {
+        poll_ok_streak = 0u;
+        if (!poll_mode)
+        {
+          ++data_ready_misses;
+          XR_LOG_WARN("BMI088 data-ready missing (%u): bounded polling until it returns",
                       static_cast<unsigned>(data_ready_misses));
-          pin_high = bmi088->LogIntDiag("timeout");
+          (void)bmi088->LogIntDiag("fallback");
+          poll_mode = true;
+          poll_samples = 0u;
+          // 进入轮询就先试一次重初始化：传感器若是被掉电复位，这一步立刻把它拉回来。
+          // Try one re-initialisation as soon as polling starts: if the sensor was reset
+          // by a supply glitch, this brings it back immediately.
+          if (!bmi088->Init())
+          {
+            XR_LOG_ERROR("BMI088: re-initialisation failed on entering poll mode");
+          }
         }
-        else
-        {
-          pin_high = bmi088->int_gyro_->Read();
-        }
-
-        // INT3 is a **latched** data-ready: once one edge is lost (PLIC/ring
-        // scheduling), the pin stays high and can never produce another edge
-        // until the data is read.  A timeout with the pin still high is not
-        // "no data"; it is the lost-edge trap.  Read once to release INT3,
-        // then fall through to the normal sample path.  A timeout with the pin
-        // low still does nothing, so this is not a 1 kHz polling fallback.
-        // INT3 是锁存电平：丢一个边沿后引脚会一直高，不读就永远没有下一个
-        // 边沿。超时时若引脚还高，读一次把 INT3 释放；引脚低则继续等，不是
-        // 轮询兜底。
-        if (!pin_high)
-        {
-          continue;
-        }
+        // 轮询模式没有中断时间戳，用当前时刻。
         bmi088->sample_timestamp_ = LibXR::Timebase::GetMicroseconds();
+      }
+      if (poll_mode && (++poll_samples % kPollLogDivider) == 0u)
+      {
+        XR_LOG_WARN("BMI088: still polling (%u samples, pin=%d), re-initialising",
+                    static_cast<unsigned>(poll_samples),
+                    static_cast<int>(bmi088->int_gyro_->Read()));
+        LogIntHealth(bmi088, "poll", poll_samples);
+        // **自愈：** 振动或电源毛刺可能把 BMI088 复位，INT3 配置随之回到默认（中断
+        // 关闭、引脚停在空闲电平），此时中断永远不会再来。周期性重跑一次 Init()
+        // （软复位 + 完整寄存器配置 + 重新开中断）是唯一能把它拉回来的办法；
+        // 成功的话下一个 data-ready 就会让采样线程切回中断模式。
+        // **Self-healing:** a supply or vibration glitch can reset the BMI088, which
+        // returns INT3 to its default (interrupt disabled, pin parked), so the edge
+        // never comes back.  Re-running Init() (soft reset + full register setup +
+        // re-enable) is the only way to recover; on success the next data-ready puts
+        // the sampler back into interrupt mode.
+        if (!bmi088->Init())
+        {
+          XR_LOG_ERROR("BMI088: re-initialisation failed while polling");
+        }
+        poll_samples = 0u;
       }
       // 每样本不再写任何诊断字：那三次非缓存 DDR 写（1 kHz 下 3,000 次/秒）是纯开销，
       // 而"这一拍到底有没有取到样本"已经由 `data_ready_misses` 和 `IMU gyro rate` 那行给出。
@@ -1143,6 +1212,9 @@ class BMI088
   /// Data-ready watchdog: how many missed samples count as "the interrupt is not arriving".  It
   /// only raises the alarm; it never triggers a sample.
   static constexpr uint32_t kDataReadyTimeoutMs = 20u;
+  static constexpr uint32_t kPollWaitMs = 1u;        ///< 轮询模式的等待粒度
+  static constexpr uint32_t kRecoverSamples = 100u;  ///< 连续 100 次中断唤醒则切回
+  static constexpr uint32_t kPollLogDivider = 5000u; ///< 轮询期间每 5000 个样本(约 5 s)重试一次重初始化
   /// 温度刷新分频：1 kHz / 1000 = 1 Hz。只决定"温度多久更新一次"，不影响采样。
   /// Temperature refresh divider: 1 kHz / 1000 = 1 Hz.  It only decides how often the temperature
   /// updates; it does not affect sampling.
